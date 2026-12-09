@@ -7,13 +7,13 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # Bump when the shape or the rules of a comparison change, so cached comparisons are recomputed.
-COMPARISON_VERSION = 2
+COMPARISON_VERSION = 3
 
 DEFAULT_SCORE_THRESHOLD = 5.0
 BORDERLINE_SHARE = 0.2
 GEO_MOVE_KM = 0.01
 GEO_FLAG_KM = 5.0
-MATCH_FIELDS = ("title", "keywords", "abstract")
+MATCH_FIELDS = ("title", "keywords", "disciplines", "abstract")
 TEXT_FIELDS = ("title", "keywords", "abstract")
 
 IDENTIFIER_ATTRIBUTES = ("ror", "lei", "firmenbuchnummer")

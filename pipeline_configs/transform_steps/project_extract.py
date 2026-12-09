@@ -14,7 +14,15 @@ from pipelineFramework import (
 )
 from pipeline_configs.transform_steps.scraper import GetScraperResults
 
-MATCH_ONLY_COLUMNS = ["title_en", "abstract_en", "keywords_en"]
+MATCH_ONLY_COLUMNS = [
+    "title_en",
+    "abstract_en",
+    "keywords_en",
+    "disciplines",
+    "disciplines_en",
+    "abstract_parts",
+    "abstract_en_parts",
+]
 
 
 class ProjectExtractStep(StepConfig):

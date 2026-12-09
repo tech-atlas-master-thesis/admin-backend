@@ -15,7 +15,7 @@ from pipeline_configs.scraper_steps.fwf_fetch import FetchFWF
 
 DATA_SOURCE_COLUMN = "data_source"
 ID_COLUMN = "externalId"
-LIST_TEXT_COLUMNS = ["keywords", "keywords_en"]
+LIST_TEXT_COLUMNS = ["keywords", "keywords_en", "disciplines", "disciplines_en"]
 LIST_SEPARATOR = ", "
 
 DEFAULT_COLUMNS = [
@@ -37,6 +37,20 @@ DEFAULT_COLUMNS = [
     "title_en",
     "abstract_en",
     "keywords_en",
+    "disciplines",
+    "disciplines_en",
+    "abstract_parts",
+    "abstract_en_parts",
+]
+# Inputs of the technology matching in the transform pipeline. Added even when a stored column list predates them.
+MATCH_INPUT_COLUMNS = [
+    "title_en",
+    "abstract_en",
+    "keywords_en",
+    "disciplines",
+    "disciplines_en",
+    "abstract_parts",
+    "abstract_en_parts",
 ]
 
 
@@ -88,8 +102,7 @@ class CombineScraperResults(StepConfig):
 
 
 def combine_frames(sources: Dict[str, pd.DataFrame], columns: List[str]) -> pd.DataFrame:
-    if DATA_SOURCE_COLUMN not in columns:
-        columns = [*columns, DATA_SOURCE_COLUMN]
+    columns = [*columns, *(column for column in [DATA_SOURCE_COLUMN, *MATCH_INPUT_COLUMNS] if column not in columns)]
     frames = []
     for source, frame in sources.items():
         frame = frame.copy()

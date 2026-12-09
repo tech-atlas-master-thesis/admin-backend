@@ -20,6 +20,10 @@ KEYWORD_COLUMN = "keywords"
 TITLE_EN_COLUMN = "title_en"
 ABSTRACT_EN_COLUMN = "abstract_en"
 KEYWORD_EN_COLUMN = "keywords_en"
+DISCIPLINES_COLUMN = "disciplines"
+DISCIPLINES_EN_COLUMN = "disciplines_en"
+ABSTRACT_PARTS_COLUMN = "abstract_parts"
+ABSTRACT_EN_PARTS_COLUMN = "abstract_en_parts"
 ORGANISATION_COLUMN = "organisations"
 
 RESEARCH_INSTITUTIONS_IDENTIFIER = "fwf_research_institution"
@@ -27,6 +31,10 @@ NATIONAL_PARTNERS_IDENTIFIER = "fwf_national_partner"
 INTERNATIONAL_PARTNERS_IDENTIFIER = "fwf_international_partner"
 
 MAX_REGEX_WARNING_EXAMPLES = 20
+
+DEFAULT_DISCIPLINE_CONCAT = ["_list.researchareas.de", "_list.researchfields.de", "_list.researchdisciplines.de"]
+DEFAULT_DISCIPLINE_EN_CONCAT = ["_list.researchareas.en", "_list.researchfields.en", "_list.researchdisciplines.en"]
+ABSTRACT_PART_SEPARATOR = "\n\n"
 
 
 class FetchFWF(StepConfig):
@@ -136,12 +144,19 @@ class FetchFWF(StepConfig):
                     "Zu konkatenierende Felder um die keyword Spalte zu erstellen",
                 ),
                 StepUserConfig.StepUserConfigType.LIST,
-                [
-                    "_list.researchareas.de",
-                    "_list.researchfields.de",
-                    "_list.researchdisciplines.de",
-                    "_list.keywords.split",
-                ],
+                ["_list.keywords.split"],
+            ),
+            StepUserConfig(
+                "DISCIPLINE_CONCAT",
+                LocalisationString("Discipline fields", "Disziplin Felder"),
+                LocalisationString(
+                    "Fields concatenated to the research areas, fields and disciplines. Kept apart from the "
+                    "keywords and only used to match the technologies.",
+                    "Zu konkatenierende Felder für Forschungsgebiete, -felder und -disziplinen. Getrennt von den "
+                    "Keywords und nur zur Zuordnung der Technologien verwendet.",
+                ),
+                StepUserConfig.StepUserConfigType.LIST,
+                list(DEFAULT_DISCIPLINE_CONCAT),
             ),
             StepUserConfig(
                 "ABSTRACT_CONCAT",
@@ -183,7 +198,19 @@ class FetchFWF(StepConfig):
                     "Technologien verwendet.",
                 ),
                 StepUserConfig.StepUserConfigType.LIST,
-                ["_list.researchareas.en", "_list.researchfields.en", "_list.researchdisciplines.en"],
+                [],
+            ),
+            StepUserConfig(
+                "DISCIPLINE_EN_CONCAT",
+                LocalisationString("English discipline fields", "Englische Disziplin Felder"),
+                LocalisationString(
+                    "Fields concatenated to the English research areas, fields and disciplines. Only used to match "
+                    "the technologies.",
+                    "Zu konkatenierende Felder für die englischen Forschungsgebiete, -felder und -disziplinen. Wird "
+                    "nur zur Zuordnung der Technologien verwendet.",
+                ),
+                StepUserConfig.StepUserConfigType.LIST,
+                list(DEFAULT_DISCIPLINE_EN_CONCAT),
             ),
             StepUserConfig(
                 "ORGANIZATION_PROJECT_LEADER",
@@ -324,11 +351,21 @@ class _FWFConfig:
         self.items_field: str = user_config.get("ITEMS_FIELD") or "results"
         self.page_size: int = int(user_config.get("PAGE_SIZE") or 1000)
         self.column_translations: Dict[str, str] = user_config.get("COLUMN_TRANSLATIONS")
-        self.keyword_concat: List[str] = user_config.get("KEYWORD_CONCAT")
+        self.discipline_concat: List[str] = _configured(user_config, "DISCIPLINE_CONCAT", DEFAULT_DISCIPLINE_CONCAT)
+        self.discipline_en_concat: List[str] = _configured(
+            user_config, "DISCIPLINE_EN_CONCAT", DEFAULT_DISCIPLINE_EN_CONCAT
+        )
+        # A keyword configuration saved before the disciplines got their own column still lists the discipline
+        # fields; they must not end up in the keywords as well.
+        self.keyword_concat: List[str] = [
+            field for field in user_config.get("KEYWORD_CONCAT") or [] if field not in self.discipline_concat
+        ]
         self.abstract_concat: List[str] = user_config.get("ABSTRACT_CONCAT")
         self.title_en_field: str = user_config.get("TITLE_EN_FIELD")
         self.abstract_en_concat: List[str] = user_config.get("ABSTRACT_EN_CONCAT")
-        self.keyword_en_concat: List[str] = user_config.get("KEYWORD_EN_CONCAT")
+        self.keyword_en_concat: List[str] = [
+            field for field in user_config.get("KEYWORD_EN_CONCAT") or [] if field not in self.discipline_en_concat
+        ]
         self.project_leader: str = user_config.get("ORGANIZATION_PROJECT_LEADER")
         self.organisation_sources = [
             (
@@ -363,6 +400,10 @@ class _FWFConfig:
                     TITLE_EN_COLUMN,
                     ABSTRACT_EN_COLUMN,
                     KEYWORD_EN_COLUMN,
+                    DISCIPLINES_COLUMN,
+                    DISCIPLINES_EN_COLUMN,
+                    ABSTRACT_PARTS_COLUMN,
+                    ABSTRACT_EN_PARTS_COLUMN,
                 ]
             )
         )
@@ -375,6 +416,8 @@ class _FWFConfig:
                     self.title_en_field,
                     *self.abstract_en_concat,
                     *self.keyword_en_concat,
+                    *self.discipline_concat,
+                    *self.discipline_en_concat,
                     self.project_leader,
                     *(source[0] for source in self.organisation_sources),
                 ]
@@ -387,11 +430,15 @@ def transform_documents(df: pd.DataFrame, config: _FWFConfig) -> Tuple[pd.DataFr
     for column in config.query_required_fields:
         if column not in df.columns:
             df[column] = None
-    df[ABSTRACT_COLUMN] = _concat_columns(df, config.abstract_concat, "")
+    df[ABSTRACT_PARTS_COLUMN] = _text_parts(df, config.abstract_concat)
+    df[ABSTRACT_COLUMN] = df[ABSTRACT_PARTS_COLUMN].apply(ABSTRACT_PART_SEPARATOR.join).astype(object)
     df[KEYWORD_COLUMN] = _concat_columns(df, config.keyword_concat, [])
+    df[DISCIPLINES_COLUMN] = _concat_columns(df, config.discipline_concat, [])
     df[TITLE_EN_COLUMN] = df[config.title_en_field]
-    df[ABSTRACT_EN_COLUMN] = _concat_columns(df, config.abstract_en_concat, "")
+    df[ABSTRACT_EN_PARTS_COLUMN] = _text_parts(df, config.abstract_en_concat)
+    df[ABSTRACT_EN_COLUMN] = df[ABSTRACT_EN_PARTS_COLUMN].apply(ABSTRACT_PART_SEPARATOR.join).astype(object)
     df[KEYWORD_EN_COLUMN] = _concat_columns(df, config.keyword_en_concat, [])
+    df[DISCIPLINES_EN_COLUMN] = _concat_columns(df, config.discipline_en_concat, [])
     invalid_entries: List[str] = []
     df[ORGANISATION_COLUMN] = _transform_organisations(df, config, invalid_entries)
     return df.rename(columns=config.column_translations)[config.relevant_columns], invalid_entries
@@ -405,6 +452,21 @@ def _concat_columns(df: pd.DataFrame, columns: List[str], empty_cells_fill: Any)
     for series in filled[1:]:
         result = result + series
     return result
+
+
+def _configured(user_config: UserStepConfig, key: str, default: List[str]) -> List[str]:
+    value = user_config.get(key)
+    return list(default) if value is None else list(value)
+
+
+def _text_parts(df: pd.DataFrame, columns: List[str]) -> pd.Series:
+    # One entry per non-empty field, so the summary and the final report stay separate texts for the matching.
+    def parts(row: pd.Series) -> List[str]:
+        return [value.strip() for value in row if isinstance(value, str) and value.strip()]
+
+    if not columns:
+        return pd.Series([[] for _ in range(len(df))], index=df.index, dtype=object)
+    return df[columns].apply(parts, axis=1).astype(object)
 
 
 def _fill_null_values(series: pd.Series, empty_cells_fill: Any) -> pd.Series:

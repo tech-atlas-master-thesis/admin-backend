@@ -16,16 +16,21 @@ from pipeline_configs.transform_steps.project_extract import ProjectExtractStep,
 from pipeline_configs.transform_steps.configs import GetTechnologyConfiguration
 from pipeline_configs.transform_steps.technology_matcher import (
     ScoreWeights,
+    Source,
     TechnologyTerms,
     project_texts,
     score_project,
     technologies_from_config,
 )
 
-FIELD_COLUMNS = {
-    "title": ["title", "short", "title_en"],
-    "keywords": ["keywords", "keywords_en"],
-    "abstract": ["abstract", "abstract_en"],
+FIELD_SOURCES = {
+    "title": [Source("title"), Source("short"), Source("title_en")],
+    "keywords": [Source("keywords", split=True), Source("keywords_en", split=True)],
+    "disciplines": [Source("disciplines", split=True), Source("disciplines_en", split=True)],
+    "abstract": [
+        Source("abstract_parts", parts=True, fallback="abstract"),
+        Source("abstract_en_parts", parts=True, fallback="abstract_en"),
+    ],
 }
 
 
@@ -34,9 +39,10 @@ class ProjectsFilterStep(StepConfig):
     PROGRESS_REPORTS = 10
 
     DEFAULTS = {
-        "SCORE_TITLE": 5.0,
-        "SCORE_KEYWORDS": 3.0,
-        "SCORE_ABSTRACT": 1.0,
+        "SCORE_TITLE": 3.0,
+        "SCORE_KEYWORDS": 5.0,
+        "SCORE_DISCIPLINES": 2.0,
+        "SCORE_ABSTRACT": 2.0,
         "SCORE_EXCLUDED_MULTIPLIER": 1.0,
         "SCORE_THRESHOLD": 5.0,
     }
@@ -55,6 +61,7 @@ class ProjectsFilterStep(StepConfig):
         weights = ScoreWeights(
             title=self._get(user_config, "SCORE_TITLE"),
             keywords=self._get(user_config, "SCORE_KEYWORDS"),
+            disciplines=self._get(user_config, "SCORE_DISCIPLINES"),
             abstract=self._get(user_config, "SCORE_ABSTRACT"),
             excluded_multiplier=self._get(user_config, "SCORE_EXCLUDED_MULTIPLIER"),
         )
@@ -90,7 +97,7 @@ class ProjectsFilterStep(StepConfig):
         kept: List[Dict[str, Any]] = []
         dropped = Counter()
         for project in projects:
-            match = score_project(project_texts(project, FIELD_COLUMNS), technologies, weights)
+            match = score_project(project_texts(project, FIELD_SOURCES), technologies, weights)
             for entry in match.values():
                 entry["passed"] = entry["score"] >= threshold
             # keyTechnologies keeps holding labels (in configuration order), as later steps expect.
@@ -110,42 +117,35 @@ class ProjectsFilterStep(StepConfig):
 
     def user_config(self) -> List[StepUserConfig]:
         return [
-            StepUserConfig(
+            self._weight(
                 "SCORE_TITLE",
                 LocalisationString("Score: title hit", "Punkte: Treffer im Titel"),
-                LocalisationString(
-                    "Added for every occurrence of a search term in the project title",
-                    "Wird für jedes Vorkommen eines Suchbegriffs im Projekttitel addiert",
-                ),
-                StepUserConfig.StepUserConfigType.FLOAT,
-                self.DEFAULTS["SCORE_TITLE"],
+                LocalisationString("the project title", "im Projekttitel"),
             ),
-            StepUserConfig(
+            self._weight(
                 "SCORE_KEYWORDS",
                 LocalisationString("Score: keyword hit", "Punkte: Treffer in Keywords"),
-                LocalisationString(
-                    "Added for every occurrence of a search term in the keywords given by the project",
-                    "Wird für jedes Vorkommen eines Suchbegriffs in den Keywords des Projekts addiert",
-                ),
-                StepUserConfig.StepUserConfigType.FLOAT,
-                self.DEFAULTS["SCORE_KEYWORDS"],
+                LocalisationString("the keywords given by the project", "in den Keywords des Projekts"),
             ),
-            StepUserConfig(
+            self._weight(
+                "SCORE_DISCIPLINES",
+                LocalisationString("Score: discipline hit", "Punkte: Treffer in Disziplinen"),
+                LocalisationString(
+                    "the research areas, fields and disciplines (FWF)",
+                    "in den Forschungsgebieten, -feldern und -disziplinen (FWF)",
+                ),
+            ),
+            self._weight(
                 "SCORE_ABSTRACT",
                 LocalisationString("Score: abstract hit", "Punkte: Treffer im Abstract"),
-                LocalisationString(
-                    "Added for every occurrence of a search term in the abstract",
-                    "Wird für jedes Vorkommen eines Suchbegriffs im Abstract addiert",
-                ),
-                StepUserConfig.StepUserConfigType.FLOAT,
-                self.DEFAULTS["SCORE_ABSTRACT"],
+                LocalisationString("the abstract", "im Abstract"),
             ),
             StepUserConfig(
                 "SCORE_EXCLUDED_MULTIPLIER",
                 LocalisationString("Score: excluded term multiplier", "Punkte: Multiplikator für Ausschlussbegriffe"),
                 LocalisationString(
-                    "An excluded term subtracts the score of its field times this multiplier",
-                    "Ein Ausschlussbegriff zieht die Punkte seines Feldes mal diesem Multiplikator ab",
+                    "Excluded terms are scored like search terms and subtracted, times this multiplier",
+                    "Ausschlussbegriffe werden wie Suchbegriffe bewertet und mal diesem Multiplikator abgezogen",
                 ),
                 StepUserConfig.StepUserConfigType.FLOAT,
                 self.DEFAULTS["SCORE_EXCLUDED_MULTIPLIER"],
@@ -163,6 +163,20 @@ class ProjectsFilterStep(StepConfig):
                 self.DEFAULTS["SCORE_THRESHOLD"],
             ),
         ]
+
+    def _weight(self, key: str, name: LocalisationString, where: LocalisationString) -> StepUserConfig:
+        return StepUserConfig(
+            key,
+            name,
+            LocalisationString(
+                f"Score of a search term hit in {where.en}. Further hits add less: n hits score "
+                "this value × (1 + ln n).",
+                f"Punkte für einen Treffer eines Suchbegriffs {where.de}. Weitere Treffer zählen weniger: "
+                "n Treffer ergeben diesen Wert × (1 + ln n).",
+            ),
+            StepUserConfig.StepUserConfigType.FLOAT,
+            self.DEFAULTS[key],
+        )
 
     @staticmethod
     def name() -> str:

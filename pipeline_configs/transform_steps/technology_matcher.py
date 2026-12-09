@@ -2,52 +2,61 @@ import ast
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
-FIELDS = ("title", "keywords", "abstract")
+FIELDS = ("title", "keywords", "disciplines", "abstract")
 
-# A term starts and ends at a word boundary: no letter, digit or underscore directly before or
-# after it. Hyphens and punctuation are boundaries, so "LLM" matches in "LLM-basierte".
+# A text word matches a configured word when it is the configured word plus one of these endings. The configured
+# word is never shortened, so "Graphen" matches "Graphene" but not "Graph", and "Photonik" never matches "Photon".
+ENDINGS = ("", "s", "e", "n", "en", "es", "er", "ern", "ns", "ens")
+# Acronyms match case-sensitively and only take a plural "s": "LLM" matches "LLMs", "SAF" does not match "Safe".
+ACRONYM_ENDINGS = ("", "s")
+
 _WORD = re.compile(r"\w+")
-# Separates list entries (keywords) so that no phrase can run from one entry into the next.
+# The words of a phrase may be separated in the text by whitespace and hyphens, or by the separator the
+# configured term itself uses ("Industrie 4.0", "E/E-Architektur"). Anything else ends the phrase.
+_PHRASE_GAP = re.compile(r"[\s\-‐-―]+")
+# Joins list entries (keywords, parts of a list column). "|" is no phrase gap, so no phrase runs across entries.
 _ENTRY_SEPARATOR = " | "
+# Keyword strings come as "a, b, c" (combined scraper result) or "a; b; c" (FFG).
+_KEYWORD_SPLIT = re.compile(r"\s*[;,|]\s*")
 
 
-def _normalise(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip().casefold()
+def _is_acronym(word: str) -> bool:
+    if len(word) > 5 or not any(c.isupper() for c in word):
+        return False
+    return word.isupper() or sum(c.isupper() for c in word) >= 2
 
 
-def _first_word(term: str) -> Optional[str]:
-    word = _WORD.search(term.casefold())
-    return word.group(0) if word else None
+@dataclass(frozen=True)
+class _TermWord:
+    forms: frozenset
+    literal: bool
+
+    def accepts(self, original: str, folded: str) -> bool:
+        return (original if self.literal else folded) in self.forms
 
 
-def _compile_by_first_word(terms: Iterable[str]) -> Dict[str, re.Pattern]:
-    groups: Dict[str, Dict[str, None]] = {}
-    for term in terms:
-        key = _normalise(term)
-        first = _first_word(key)
-        if key and first:
-            groups.setdefault(first, {})[key] = None
-    patterns = {}
-    for first, keys in groups.items():
-        # Longest first, so the regex alternation prefers the longer of two overlapping terms.
-        ordered = sorted(keys, key=len, reverse=True)
-        alternatives = "|".join(r"\s+".join(re.escape(part) for part in key.split(" ")) for key in ordered)
-        patterns[first] = re.compile(rf"(?:{alternatives})(?!\w)", re.IGNORECASE)
-    return patterns
+def _term_word(word: str) -> _TermWord:
+    if _is_acronym(word):
+        return _TermWord(frozenset(word + ending for ending in ACRONYM_ENDINGS), True)
+    folded = word.casefold()
+    return _TermWord(frozenset(folded + ending for ending in ENDINGS), False)
 
 
-class _Text:
-    """A text with the start positions of each of its (casefolded) words."""
+@dataclass(frozen=True)
+class _Term:
+    text: str
+    words: Tuple[_TermWord, ...]
+    separators: Tuple[str, ...]
 
-    __slots__ = ("text", "positions")
-
-    def __init__(self, text: str):
-        self.text = text
-        self.positions: Dict[str, List[int]] = {}
-        for word in _WORD.finditer(text):
-            self.positions.setdefault(word.group(0).casefold(), []).append(word.start())
+    @classmethod
+    def parse(cls, text: str) -> Optional["_Term"]:
+        found = list(_WORD.finditer(text))
+        if not found:
+            return None
+        separators = tuple(text[a.end() : b.start()].strip() for a, b in zip(found, found[1:]))
+        return cls(text, tuple(_term_word(word.group(0)) for word in found), separators)
 
 
 @dataclass
@@ -56,19 +65,12 @@ class TechnologyTerms:
     short: str
     any_of: List[str]
     excluded: List[str]
-    positive_patterns: Dict[str, re.Pattern] = field(init=False, repr=False)
-    excluded_patterns: Dict[str, re.Pattern] = field(init=False, repr=False)
-    first_words: set = field(init=False, repr=False)
-    canonical: Dict[str, str] = field(init=False, repr=False)
+    positive: List[_Term] = field(init=False, repr=False)
+    negative: List[_Term] = field(init=False, repr=False)
 
     def __post_init__(self):
-        self.positive_patterns = _compile_by_first_word(self.any_of)
-        self.excluded_patterns = _compile_by_first_word(self.excluded)
-        self.first_words = {w for w in map(_first_word, [*self.any_of, *self.excluded]) if w}
-        # Maps the normalised matched text back to the term as written in the configuration.
-        self.canonical = {}
-        for term in [*self.any_of, *self.excluded]:
-            self.canonical.setdefault(_normalise(term), term)
+        self.positive = [term for term in map(_Term.parse, dict.fromkeys(self.any_of)) if term]
+        self.negative = [term for term in map(_Term.parse, dict.fromkeys(self.excluded)) if term]
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "TechnologyTerms":
@@ -79,36 +81,89 @@ class TechnologyTerms:
             raise KeyError(f"Technology configuration {config.get('label')} has no short")
         return cls(config.get("label"), config["short"], search["anyOf"], search.get("excluded") or [])
 
-    def count(self, patterns: Dict[str, re.Pattern], texts: List[_Text]) -> Dict[str, int]:
-        counts: Dict[str, int] = {}
-        for text in texts:
-            starts = sorted(
-                (start, patterns[word]) for word in patterns.keys() & text.positions for start in text.positions[word]
-            )
-            free_from = 0
-            for start, pattern in starts:
-                if start < free_from:
+
+class _Token:
+    __slots__ = ("original", "folded", "start", "end")
+
+    def __init__(self, found: re.Match):
+        self.original = found.group(0)
+        self.folded = self.original.casefold()
+        self.start = found.start()
+        self.end = found.end()
+
+
+# (technology index, excluded?) -> {term as configured: count}
+TextHits = Dict[Tuple[int, bool], Dict[str, int]]
+
+
+# The configured technologies plus a lookup from every form of the first word of a term to the terms it starts.
+class TechnologyIndex(List[TechnologyTerms]):
+    def __init__(self, technologies: Iterable[TechnologyTerms]):
+        super().__init__(technologies)
+        self._folded: Dict[str, List[Tuple[int, bool, _Term]]] = {}
+        self._literal: Dict[str, List[Tuple[int, bool, _Term]]] = {}
+        for index, tech in enumerate(self):
+            for excluded, terms in ((False, tech.positive), (True, tech.negative)):
+                for term in terms:
+                    first = term.words[0]
+                    target = self._literal if first.literal else self._folded
+                    for form in first.forms:
+                        target.setdefault(form, []).append((index, excluded, term))
+
+    def find(self, text: str) -> Tuple[TextHits, Dict[Tuple[int, str], set]]:
+        tokens = [_Token(found) for found in _WORD.finditer(text)]
+        hits: TextHits = {}
+        forms: Dict[Tuple[int, str], set] = {}
+        free_from: Dict[Tuple[int, bool], int] = {}
+        for position, token in enumerate(tokens):
+            candidates = [*self._folded.get(token.folded, ()), *self._literal.get(token.original, ())]
+            if not candidates:
+                continue
+            # Per technology and polarity, the longest term starting here wins.
+            best: Dict[Tuple[int, bool], Tuple[int, _Term]] = {}
+            for index, excluded, term in candidates:
+                key = (index, excluded)
+                if position < free_from.get(key, 0):
                     continue
-                found = pattern.match(text.text, start)
-                if found:
-                    term = self.canonical.get(_normalise(found.group(0)), found.group(0))
-                    counts[term] = counts.get(term, 0) + 1
-                    free_from = found.end()
-        return counts
+                length = self._match_length(text, tokens, position, term)
+                if length and (key not in best or length > best[key][0]):
+                    best[key] = (length, term)
+            for key, (length, term) in best.items():
+                counts = hits.setdefault(key, {})
+                counts[term.text] = counts.get(term.text, 0) + 1
+                free_from[key] = position + length
+                forms.setdefault((key[0], term.text), set()).add(text[token.start : tokens[position + length - 1].end])
+        return hits, forms
+
+    @staticmethod
+    def _match_length(text: str, tokens: List[_Token], position: int, term: _Term) -> int:
+        if position + len(term.words) > len(tokens):
+            return 0
+        for offset, word in enumerate(term.words):
+            token = tokens[position + offset]
+            if not word.accepts(token.original, token.folded):
+                return 0
+            if offset:
+                gap = text[tokens[position + offset - 1].end : token.start]
+                separator = term.separators[offset - 1]
+                if not (_PHRASE_GAP.fullmatch(gap) or (separator and gap.strip() == separator)):
+                    return 0
+        return len(term.words)
 
 
 @dataclass
 class ScoreWeights:
     title: float = 5
-    keywords: float = 3
-    abstract: float = 1
+    keywords: float = 5
+    disciplines: float = 2
+    abstract: float = 2
     excluded_multiplier: float = 1
 
     def of(self, field_name: str) -> float:
         return getattr(self, field_name)
 
 
-def technologies_from_config(tech_config: List[Dict[str, Any]]) -> List[TechnologyTerms]:
+def technologies_from_config(tech_config: List[Dict[str, Any]]) -> TechnologyIndex:
     technologies = [
         TechnologyTerms.from_config(tech) for tech_field in tech_config for tech in tech_field["technologies"]
     ]
@@ -116,53 +171,122 @@ def technologies_from_config(tech_config: List[Dict[str, Any]]) -> List[Technolo
     duplicates = sorted({short for short in shorts if shorts.count(short) > 1})
     if duplicates:
         raise ValueError(f"Technology shorts must be unique, duplicated: {', '.join(duplicates)}")
-    return technologies
+    return TechnologyIndex(technologies)
+
+
+# A project column that feeds a field. parts: the column holds a list whose entries are separate texts (summary
+# and final report). split: the column holds entries such as keywords, kept apart so no phrase spans two of them.
+# fallback: column read instead when this one is empty (scraper results from before the column existed).
+@dataclass(frozen=True)
+class Source:
+    column: str
+    parts: bool = False
+    split: bool = False
+    fallback: Optional[str] = None
+
+
+FieldSources = Dict[str, List[Union[str, Source]]]
 
 
 def _is_missing(value: Any) -> bool:
     return value is None or (isinstance(value, float) and math.isnan(value))
 
 
-def _as_texts(value: Any) -> List[str]:
-    if _is_missing(value):
-        return []
+def _as_entries(value: Any) -> Optional[List[str]]:
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
             try:
                 parsed = ast.literal_eval(stripped)
-                if isinstance(parsed, (list, tuple)):
-                    value = parsed
             except ValueError, SyntaxError:
-                pass
+                return None
+            if isinstance(parsed, (list, tuple)):
+                value = parsed
     if isinstance(value, (list, tuple)):
-        entries = [str(entry) for entry in value if not _is_missing(entry)]
-        return [_ENTRY_SEPARATOR.join(entries)] if entries else []
-    return [str(value)]
+        return [str(entry) for entry in value if not _is_missing(entry) and str(entry).strip()]
+    return None
 
 
-def project_texts(project: Dict[str, Any], field_columns: Dict[str, List[str]]) -> Dict[str, List[str]]:
-    return {
-        field_name: [text for column in columns for text in _as_texts(project.get(column))]
-        for field_name, columns in field_columns.items()
-    }
+def _source_texts(project: Dict[str, Any], source: Source) -> List[str]:
+    value = project.get(source.column)
+    if _is_missing(value):
+        return []
+    entries = _as_entries(value)
+    if entries is None:
+        text = str(value)
+        if not text.strip():
+            return []
+        entries = [part for part in _KEYWORD_SPLIT.split(text) if part] if source.split else [text]
+    elif source.split:
+        entries = [part for entry in entries for part in _KEYWORD_SPLIT.split(entry) if part]
+    if not entries:
+        return []
+    return entries if source.parts else [_ENTRY_SEPARATOR.join(entries)]
+
+
+# Every text a field is read from. score_project counts the text with the most hits per field, so a German and
+# an English version, or a title and the acronym repeating it, do not add up.
+def project_texts(project: Dict[str, Any], field_sources: FieldSources) -> Dict[str, List[str]]:
+    texts: Dict[str, List[str]] = {}
+    for field_name, sources in field_sources.items():
+        field_texts: List[str] = []
+        for source in sources:
+            source = source if isinstance(source, Source) else Source(source)
+            found = _source_texts(project, source)
+            if not found and source.fallback:
+                found = _source_texts(project, Source(source.fallback, split=source.split))
+            field_texts.extend(found)
+        texts[field_name] = field_texts
+    return texts
+
+
+def _evidence(weight: float, count: int) -> float:
+    # Repeated hits add less and less: 1 hit = weight, 2 = 1.69 × weight, 5 = 2.61 × weight.
+    return weight * (1 + math.log(count)) if count > 0 else 0.0
 
 
 def score_project(
     texts: Dict[str, List[str]], technologies: List[TechnologyTerms], weights: ScoreWeights
 ) -> Dict[str, Dict[str, Any]]:
-    indexed = {f: [_Text(text) for text in texts.get(f, [])] for f in FIELDS}
-    words = {word for field_texts in indexed.values() for text in field_texts for word in text.positions}
+    index = technologies if isinstance(technologies, TechnologyIndex) else TechnologyIndex(technologies)
+    # (technology index, excluded?) -> field -> per text {term: count}
+    per_text: Dict[Tuple[int, bool], Dict[str, List[Dict[str, int]]]] = {}
+    forms: Dict[Tuple[int, str], set] = {}
+    for field_name in FIELDS:
+        for text in texts.get(field_name, []):
+            hits, text_forms = index.find(text)
+            for key, counts in hits.items():
+                per_text.setdefault(key, {}).setdefault(field_name, []).append(counts)
+            for key, surface in text_forms.items():
+                forms.setdefault(key, set()).update(surface)
+
     result: Dict[str, Dict[str, Any]] = {}
-    for tech in technologies:
-        if not (tech.first_words & words):
-            continue
-        matches = {f: tech.count(tech.positive_patterns, indexed[f]) for f in FIELDS}
-        excluded = {f: tech.count(tech.excluded_patterns, indexed[f]) for f in FIELDS}
-        if not any(matches.values()) and not any(excluded.values()):
-            continue
-        score = sum(weights.of(f) * sum(matches[f].values()) for f in FIELDS) - weights.excluded_multiplier * sum(
-            weights.of(f) * sum(excluded[f].values()) for f in FIELDS
-        )
-        result[tech.short] = {"label": tech.label, "score": score, "matches": matches, "excluded": excluded}
+    for tech_index in sorted({tech_index for tech_index, _ in per_text}):
+        tech = index[tech_index]
+        entry: Dict[str, Any] = {"label": tech.label}
+        score = 0.0
+        for excluded, sign, key_prefix in ((False, 1.0, "matches"), (True, -weights.excluded_multiplier, "excluded")):
+            by_field = per_text.get((tech_index, excluded), {})
+            found = {f: _sum_counts(by_field.get(f, [])) for f in FIELDS}
+            counted = {f: max((sum(c.values()) for c in by_field.get(f, [])), default=0) for f in FIELDS}
+            score += sign * sum(_evidence(weights.of(f), counted[f]) for f in FIELDS)
+            entry[key_prefix] = found
+            entry["counted" if not excluded else "countedExcluded"] = counted
+        entry["score"] = round(score, 4)
+        variants = {
+            term: sorted(surface)
+            for (i, term), surface in forms.items()
+            if i == tech_index and any(s.casefold() != term.casefold() for s in surface)
+        }
+        if variants:
+            entry["forms"] = variants
+        result[tech.short] = entry
     return result
+
+
+def _sum_counts(counts: List[Dict[str, int]]) -> Dict[str, int]:
+    total: Dict[str, int] = {}
+    for text_counts in counts:
+        for term, count in text_counts.items():
+            total[term] = total.get(term, 0) + count
+    return total

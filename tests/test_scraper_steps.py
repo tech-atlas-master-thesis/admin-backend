@@ -161,9 +161,15 @@ def test_fwf_transform_documents():
     assert frame.loc["P-1", "title"] == "Maschinelles Lernen"
     assert frame.loc["P-1", "title_en"] == "Machine Learning"
     assert frame.loc["P-1", "abstract"] == "Zusammenfassung"
-    assert frame.loc["P-1", "keywords"] == ["Informatik", "KI"]
-    assert frame.loc["P-1", "keywords_en"] == ["Computer Science"]
+    assert frame.loc["P-1", "abstract_parts"] == ["Zusammenfassung"]
+    assert frame.loc["P-1", "abstract_en_parts"] == ["Summary"]
+    # Research areas, fields and disciplines are kept apart from the author keywords.
+    assert frame.loc["P-1", "keywords"] == ["KI"]
+    assert frame.loc["P-1", "disciplines"] == ["Informatik"]
+    assert frame.loc["P-1", "keywords_en"] == []
+    assert frame.loc["P-1", "disciplines_en"] == ["Computer Science"]
     assert frame.loc["P-2", "keywords"] == []
+    assert frame.loc["P-2", "abstract"] == ""
 
     organisations = json.loads(frame.loc["P-1", "organisations"])
     assert [org["organisationName"] for org in organisations] == ["Universität Wien", "TU Graz", "MIT"]
@@ -224,6 +230,38 @@ async def test_fwf_fetch_pages_through_all_documents(monkeypatch):
     assert [request["offset"] for request in session.requests] == [0, 4]
 
 
+def test_fwf_abstract_parts_stay_separate():
+    documents = fwf_documents()
+    documents["_str.prfinalreport.de"] = ["Endbericht", None]
+    config = _FWFConfig(get_default_user_config(FetchFWF()))
+    frame = transform_documents(documents, config)[0].set_index("externalId")
+
+    assert frame.loc["P-1", "abstract_parts"] == ["Zusammenfassung", "Endbericht"]
+    assert frame.loc["P-1", "abstract"] == "Zusammenfassung\n\nEndbericht"
+
+
+def test_fwf_keyword_config_saved_before_disciplines_does_not_duplicate_them():
+    user_config = get_default_user_config(FetchFWF())
+    user_config["KEYWORD_CONCAT"] = [
+        "_list.researchareas.de",
+        "_list.researchfields.de",
+        "_list.researchdisciplines.de",
+        "_list.keywords.split",
+    ]
+    user_config["KEYWORD_EN_CONCAT"] = [
+        "_list.researchareas.en",
+        "_list.researchfields.en",
+        "_list.researchdisciplines.en",
+    ]
+    del user_config["DISCIPLINE_CONCAT"], user_config["DISCIPLINE_EN_CONCAT"]
+    frame = transform_documents(fwf_documents(), _FWFConfig(user_config))[0].set_index("externalId")
+
+    assert frame.loc["P-1", "keywords"] == ["KI"]
+    assert frame.loc["P-1", "disciplines"] == ["Informatik"]
+    assert frame.loc["P-1", "keywords_en"] == []
+    assert frame.loc["P-1", "disciplines_en"] == ["Computer Science"]
+
+
 # --- Combine ---------------------------------------------------------------------------------------------------
 
 
@@ -242,6 +280,8 @@ def test_combine_frames():
                 "grant": "10.55776/P1",
                 "keywords": ["Informatik", "KI"],
                 "keywords_en": [],
+                "disciplines": ["Informatik"],
+                "abstract_parts": ["Zusammenfassung", "Endbericht"],
                 "organisations": "[]",
                 "_list.principalinvestigator.researchinstitute.name": "Uni Wien",
             }
@@ -255,7 +295,18 @@ def test_combine_frames():
     assert combined.loc[0, "title"] == "AI"
     assert combined.loc[1, "keywords"] == "Informatik, KI"
     assert pd.isna(combined.loc[1, "keywords_en"])
+    assert combined.loc[1, "disciplines"] == "Informatik"
+    assert combined.loc[1, "abstract_parts"] == ["Zusammenfassung", "Endbericht"]
     assert pd.isna(combined.loc[0, "grant"]) and pd.isna(combined.loc[1, "bidding"])
+
+
+def test_combine_adds_match_columns_to_a_stored_column_list():
+    fwf = pd.DataFrame([{"externalId": "P-1", "title": "ML", "disciplines": ["Informatik"]}])
+    ffg = pd.DataFrame([{"externalId": 1, "title": "AI"}])
+    combined = combine_frames({"FFG": ffg, "FWF": fwf}, ["externalId", "title"])
+
+    assert list(combined.columns)[:3] == ["externalId", "title", "data_source"]
+    assert combined.loc[1, "disciplines"] == "Informatik"
 
 
 @pytest.mark.asyncio
