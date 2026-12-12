@@ -199,6 +199,7 @@ class FetchFWF(StepConfig):
                 ),
                 StepUserConfig.StepUserConfigType.LIST,
                 [],
+                False,
             ),
             StepUserConfig(
                 "DISCIPLINE_EN_CONCAT",
